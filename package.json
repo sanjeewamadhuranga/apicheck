@@ -1,0 +1,34 @@
+{
+  "name": "@sanjeewamadhuranga/apicheck",
+  "version": "0.1.0",
+  "description": "Catches hallucinated API calls in AI-generated code by validating them against real, installed package versions.",
+  "type": "module",
+  "bin": {
+    "apicheck": "./bin/apicheck.js"
+  },
+  "scripts": {
+    "test": "node --test test/",
+    "lint": "node --check bin/apicheck.js"
+  },
+  "files": [
+    "bin/",
+    "src/"
+  ],
+  "keywords": [
+    "ai",
+    "llm",
+    "hallucination",
+    "static-analysis",
+    "linter",
+    "api",
+    "agent",
+    "codegen"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "typescript": "^5.4.0"
+  }
+}
