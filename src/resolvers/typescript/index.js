@@ -95,29 +95,105 @@ export function loadModuleSymbol(dtsPath) {
   return { checker, moduleSymbol };
 }
 
+/** Follow an alias symbol to its target (e.g. the `_` behind `export = _`). */
+function resolveAlias(checker, sym) {
+  if (sym.flags & ts.SymbolFlags.Alias) {
+    try {
+      return checker.getAliasedSymbol(sym);
+    } catch {
+      /* not resolvable as alias */
+    }
+  }
+  return sym;
+}
+
 /**
- * The set of top-level exported names for a module.
+ * Resolve the type a symbol denotes and add every property name of that type
+ * to `names`. Used for the CommonJS `export =` surface: the assignment points
+ * at a value (e.g. `const _: LoDashStatic`) whose *type* carries the real API.
+ * @param {ts.TypeChecker} checker
+ * @param {ts.Symbol} sym
+ * @param {Set<string>} names
+ */
+function addTypeMembers(checker, sym, names) {
+  const resolved = resolveAlias(checker, sym);
+  const decl = (resolved.declarations && resolved.declarations[0]) || (sym.declarations && sym.declarations[0]);
+
+  let type;
+  if (decl) {
+    try {
+      type = checker.getTypeOfSymbolAtLocation(resolved, decl);
+    } catch {
+      /* fall through */
+    }
+  }
+  // Interface/namespace symbols carry a declared type rather than a value type.
+  if (!type) {
+    try {
+      type = checker.getDeclaredTypeOfSymbol(resolved);
+    } catch {
+      /* give up on this symbol */
+    }
+  }
+  if (type) {
+    for (const p of checker.getPropertiesOfType(type)) names.add(p.getName());
+  }
+}
+
+/**
+ * The set of exported names for a module — the ground-truth API surface.
  *
- * ⚠️ INCOMPLETE — handles ES modules only. CommonJS `export =` packages
- * (lodash, express, ~half of npm) will return an almost-empty set here,
- * causing FALSE POSITIVES on every real export. This was verified against
- * lodash during scaffolding: getExportsOfModule returned 1 symbol ("export=").
+ * Handles all three module shapes the SPEC calls out:
+ *   1. ES modules (`export const`/`function`, re-exports) → getExportsOfModule.
+ *   2. CommonJS `export =` (lodash, express, much of npm, @types/react) →
+ *      resolve the export-assignment symbol's *type* and enumerate its
+ *      properties. getExportsOfModule alone returns only the namespace types
+ *      (e.g. LoDashStatic) and NOT the callable members (chunk, map, ...),
+ *      which is the catastrophic-false-positive trap from the SPEC.
+ *   3. UMD globals / anything unresolvable → if we cannot build a non-empty
+ *      surface, return null so the caller reports `unknown`, never `missing`.
  *
- * Claude Code MUST extend this to:
- *   - detect the `export =` assignment symbol,
- *   - resolve getTypeOfSymbolAtLocation on it,
- *   - enumerate getPropertiesOfType(type) for the real member surface.
  * Gate: a valid lodash import must yield ZERO missing findings.
  *
  * @param {ts.TypeChecker} checker
  * @param {ts.Symbol} moduleSymbol
- * @returns {Set<string>}
+ * @returns {Set<string>|null} the export surface, or null if it can't be proven
  */
 export function exportNames(checker, moduleSymbol) {
   const names = new Set();
-  for (const s of checker.getExportsOfModule(moduleSymbol)) {
-    names.add(s.getName());
+
+  // 1. ES module / namespace exports. Follows `export *` and re-export chains.
+  let moduleExports = [];
+  try {
+    moduleExports = checker.getExportsOfModule(moduleSymbol);
+  } catch {
+    /* non-module symbol */
   }
+  for (const s of moduleExports) {
+    const n = s.getName();
+    if (n === "export=" || n === ts.InternalSymbolName.ExportEquals) continue;
+    names.add(n);
+  }
+
+  // 2. CommonJS `export =`. The assignment symbol lives in the module's
+  //    exports table (and is sometimes also returned by getExportsOfModule).
+  const exportEquals =
+    moduleSymbol.exports?.get(ts.InternalSymbolName.ExportEquals) ||
+    moduleExports.find((s) => s.getName() === "export=");
+  if (exportEquals) {
+    addTypeMembers(checker, exportEquals, names);
+    // A namespace can be merged onto the export-equals value (the lodash `_`
+    // namespace). Pick up its own exported members too.
+    const resolved = resolveAlias(checker, exportEquals);
+    resolved.exports?.forEach((_v, key) => {
+      const k = String(key);
+      if (k !== "export=" && !k.startsWith("__")) names.add(k);
+    });
+  }
+
+  // Couldn't prove any surface → unknown, never missing. Protects the
+  // zero-false-positive contract for opaque/UMD/typeless modules.
+  if (names.size === 0) return null;
   return names;
 }
 
@@ -137,6 +213,12 @@ export function parseFile(filePath) {
   const uses = [];
   // Map local name -> source package, so we can attribute uses.
   const localToSource = new Map();
+  // Locals that ARE the module object (namespace/default import). Only these
+  // are safe to flat-check member access against the export surface: `ns.member`
+  // resolves to a top-level export. Named-import locals are NOT included — a
+  // named binding's members (`z.string` from `import { z }`) walk into a value's
+  // type, not the module surface, so flat-checking them would be a false positive.
+  const memberRoots = new Map();
 
   /** @param {ts.Node} node */
   function visit(node) {
@@ -151,11 +233,13 @@ export function parseFile(filePath) {
           if (clause.name) {
             entry.default = clause.name.text;
             localToSource.set(clause.name.text, source);
+            memberRoots.set(clause.name.text, source);
           }
           const nb = clause.namedBindings;
           if (nb && ts.isNamespaceImport(nb)) {
             entry.namespace = nb.name.text;
             localToSource.set(nb.name.text, source);
+            memberRoots.set(nb.name.text, source);
           } else if (nb && ts.isNamedImports(nb)) {
             for (const el of nb.elements) {
               const imported = (el.propertyName ?? el.name).text;
@@ -170,9 +254,21 @@ export function parseFile(filePath) {
         imports.set(source, entry);
       }
     }
-    // TODO (Claude Code): handle PropertyAccessExpression on a namespace/default
-    // import — e.g. `_.chunk`, `stripe.charges.create` — by resolving
-    // localToSource.get(rootIdentifier) and pushing member chains into `uses`.
+    // Member access on an imported namespace/default binding — e.g. `_.chunk`,
+    // `stripe.charges`. We check the FIRST hop against the package's export
+    // surface (the directly-resolvable, false-positive-safe level). Deeper hops
+    // (`stripe.charges.create`) need a per-hop type walk and are deferred to a
+    // later phase; treating them flatly here would risk false positives.
+    else if (
+      ts.isPropertyAccessExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      memberRoots.has(node.expression.text)
+    ) {
+      const source = memberRoots.get(node.expression.text);
+      const member = node.name.text;
+      const pos = sf.getLineAndCharacterOfPosition(node.name.getStart(sf));
+      uses.push({ symbol: member, source, line: pos.line + 1, col: pos.character + 1 });
+    }
     ts.forEachChild(node, visit);
   }
   visit(sf);
